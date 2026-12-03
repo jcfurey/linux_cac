@@ -3,8 +3,7 @@
 # cac_setup.sh
 # Description: Setup a Linux environment for Common Access Card use.
 
-# Ensure globs that match nothing expand to nothing (not the literal pattern),
-# so an empty certificate directory can't produce a bogus "*.cer" import.
+# An empty certificate directory should produce an empty list.
 shopt -s nullglob
 
 # Constants
@@ -20,9 +19,8 @@ INFO_COLOR='\033[0;33m'             # Yellow for notes
 NO_COLOR='\033[0m'                  # Revert terminal back to no color
 
 DB_FILENAME="cert9.db"
-CERT_EXTENSION="cer"
-CERT_FILENAME="AllCerts"
-BUNDLE_FILENAME="AllCerts.zip"
+BUNDLE_FILENAME="unclass-certificates_pkcs7_DoD.zip"
+CERT_URL="https://dl.dod.cyber.mil/wp-content/uploads/pki-pke/zip/$BUNDLE_FILENAME"
 MODULE_NAME="CAC Module (OpenSC)" # NSS security-module display name for the OpenSC PKCS#11 library
 
 # Display name, executable and browser family.
@@ -47,7 +45,6 @@ main ()
     OS_FAMILY=""                        # Detected OS family (debian/fedora/arch)
 
     ORIG_HOME=""                        # Home dir of the invoking user (set by user_check)
-    CERT_URL="https://militarycac.com/maccerts/$BUNDLE_FILENAME"
     total_imported=0                    # Running count of certificates imported
 
     local -a selected_browsers=()
@@ -90,29 +87,42 @@ main ()
         exit "$E_DATABASE"
     fi
 
-    # Pull all necessary files
-    print_info "Downloading DoD certificates..."
-    if ! as_user wget -qO "$DWNLD_DIR/$BUNDLE_FILENAME" "$CERT_URL"
+    print_info "Downloading the DISA DoD certificate bundle..."
+    if ! as_user wget -nv -O "$DWNLD_DIR/$BUNDLE_FILENAME" "$CERT_URL"
     then
         print_err "Failed to download DoD certificates from $CERT_URL"
         exit 1
     fi
-    print_info "Done."
-
-    if ! as_user unzip -qo "$DWNLD_DIR/$BUNDLE_FILENAME" -d "$DWNLD_DIR/$CERT_FILENAME"
+    if ! extract_certificates
     then
-        print_err "Failed to extract certificate bundle. The download may be corrupt."
+        print_err "Could not read the DoD PKCS#7 certificate bundle from $CERT_URL"
         exit "$E_DATABASE"
     fi
 
-    # Ensure at least one certificate was actually extracted before importing
-    local -a cert_files
-    cert_files=("$DWNLD_DIR/$CERT_FILENAME"/*."$CERT_EXTENSION")
-    if [ "${#cert_files[@]}" -eq 0 ]
-    then
-        print_err "No certificates (*.$CERT_EXTENSION) found in the downloaded bundle. Aborting."
-        exit "$E_DATABASE"
-    fi
+    local -a cert_files=("$DWNLD_DIR"/ca-*.pem) cert_names=() cert_trust=()
+    local cert details subject fingerprint
+    for cert in "${cert_files[@]}"
+    do
+        if ! details="$(as_user openssl x509 -in "$cert" -noout -nameopt RFC2253 -subject -sha256 -fingerprint)"
+        then
+            print_err "Could not read certificate ${cert##*/} from the DoD bundle."
+            exit "$E_DATABASE"
+        fi
+        subject="${details%%$'\n'*}"
+        subject="${subject#subject=}"
+        subject="${subject#CN=}"
+        fingerprint="${details##*=}"
+        fingerprint="${fingerprint//:/}"
+        cert_names+=("${subject%%,*} (${fingerprint:0:16})")
+
+        # Only self-signed roots get explicit trust. Other CAs build chains.
+        if as_user openssl verify -no_check_time -check_ss_sig -trusted "$cert" "$cert" >/dev/null 2>&1
+        then
+            cert_trust+=("TC,,")
+        else
+            cert_trust+=(",,")
+        fi
+    done
 
     local db failed=0
     for db in "${databases[@]}"
@@ -140,6 +150,12 @@ main ()
     print_info "Configured browser(s): ${found_browsers[*]}"
     print_info "Certificate databases updated: ${#databases[@]}"
     print_info "Total certificates imported: $total_imported"
+    if as_user timeout 10 opensc-tool --name >/dev/null 2>&1
+    then
+        print_info "OpenSC can read the inserted smart card."
+    else
+        print_info "OpenSC could not read a smart card. Reinsert your CAC and check it with 'opensc-tool --name'."
+    fi
     echo
     print_info "Next steps:"
     print_info "  1. Insert your CAC and fully restart your browser(s)."
@@ -272,9 +288,15 @@ init_browser_profile_dbs ()
 
 init_chromium_dbs ()
 {
-    local legacy="$ORIG_HOME/.pki/nssdb" modern="$ORIG_HOME/.local/share/pki/nssdb"
-    # Older releases require the legacy path. Newer releases also honor it,
-    # but creating it alongside an existing modern database can mask that DB.
+    local legacy="$ORIG_HOME/.pki/nssdb" data_home="$ORIG_HOME/.local/share" modern
+    if [[ "${XDG_DATA_HOME:-}" == /* ]]
+    then
+        data_home="$XDG_DATA_HOME"
+    fi
+    modern="${data_home%/}/pki/nssdb"
+    # Chromium 146+ uses the XDG path when the legacy directory is absent.
+    # Create the legacy DB only when neither DB exists so older releases work
+    # on fresh installs without masking an existing XDG database.
     if [ -d "$legacy" ] || [ ! -d "$modern" ]
     then
         init_nss_db "$legacy" || return 1
@@ -571,17 +593,34 @@ init_browser_dbs ()
     fi
 }
 
+# The ZIP contains a combined DER bundle alongside per-root bundles.
+extract_certificates () (
+    set -o pipefail
+    as_user unzip -Cp "$DWNLD_DIR/$BUNDLE_FILENAME" '*_dod.der.p7b' |
+        as_user openssl pkcs7 -inform DER -print_certs |
+        as_user awk -v dir="$DWNLD_DIR" '
+            /^-----BEGIN CERTIFICATE-----$/ { path = sprintf("%s/ca-%03d.pem", dir, ++count) }
+            path != "" { print > path }
+            /^-----END CERTIFICATE-----$/ && path != "" {
+                if (close(path) != 0) exit 1
+                path = ""
+            }
+            END { if (!count || path != "") exit 1 }
+        '
+)
+
 import_certs ()
 {
-    local db="$1" cert imported=0 failed=0
+    local db="$1" index imported=0 failed=0
     print_info "Loading certificates into $db"
-    for cert in "${cert_files[@]}"
+    for index in "${!cert_files[@]}"
     do
-        if as_user certutil -d "sql:$db" -A -t TC -n "${cert##*/}" -i "$cert"
+        if as_user certutil -d "sql:$db" -A -a -t "${cert_trust[index]}" \
+            -n "${cert_names[index]}" -i "${cert_files[index]}"
         then
             imported=$((imported + 1))
         else
-            print_err "Could not import ${cert##*/} into $db"
+            print_err "Could not import ${cert_names[index]} into $db"
             failed=$((failed + 1))
         fi
     done
@@ -660,13 +699,13 @@ install_packages ()
     case "$OS_FAMILY" in
         debian)
             apt update || print_err "apt update reported errors; attempting to continue..."
-            DEBIAN_FRONTEND=noninteractive apt install -y libpcsclite1 pcscd libccid libpcsc-perl pcsc-tools libnss3-tools unzip wget opensc || return 1
+            DEBIAN_FRONTEND=noninteractive apt install -y libpcsclite1 pcscd libccid libpcsc-perl pcsc-tools libnss3-tools unzip wget opensc openssl || return 1
             ;;
         fedora)
-            dnf install -y pcsc-lite pcsc-lite-ccid opensc nss-tools unzip wget pcsc-tools || return 1
+            dnf install -y pcsc-lite pcsc-lite-ccid opensc openssl nss-tools unzip wget pcsc-tools || return 1
             ;;
         arch)
-            pacman -S --needed --noconfirm pcsclite ccid opensc nss unzip wget pcsc-tools || return 1
+            pacman -S --needed --noconfirm pcsclite ccid opensc openssl nss unzip wget pcsc-tools || return 1
             ;;
     esac
 } # install_packages

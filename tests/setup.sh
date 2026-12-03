@@ -3,6 +3,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 source ./cac_setup.sh
+unset XDG_DATA_HOME
 
 scratch="$(mktemp -d)"
 trap 'rm -rf -- "$scratch"' EXIT
@@ -22,14 +23,28 @@ as_user () {
 pgrep () { return 1; }
 systemctl () { [[ "$*" == 'enable --now pcscd.socket' ]]; }
 wget () {
-    [[ "$1" == -qO ]] || return 1
-    cp -- "$scratch/bundle.zip" "$2"
-    dirname "$2" > "$scratch/download-dir"
+    [[ "$1" == -nv && "$2" == -O && "$4" == "$CERT_URL" ]] || return 1
+    cp -- "$scratch/bundle.zip" "$3"
+    dirname "$3" > "$scratch/download-dir"
 }
 
+bundle_member="Certificates_PKCS7_v5_14_DoD/Certificates_PKCS7_v5_14_DoD.der.p7b"
+mkdir -p "$scratch/${bundle_member%/*}"
 openssl req -x509 -newkey rsa:2048 -nodes -subj /CN=Linux-CAC-test \
-    -keyout "$scratch/test.key" -outform DER -out "$scratch/Test CA.cer" 2>/dev/null
-zip -qj "$scratch/bundle.zip" "$scratch/Test CA.cer"
+    -keyout "$scratch/test.key" -out "$scratch/root.pem" 2>/dev/null
+openssl req -new -newkey rsa:2048 -nodes -subj /CN=Linux-CAC-intermediate \
+    -keyout "$scratch/intermediate.key" -out "$scratch/intermediate.csr" 2>/dev/null
+printf 'basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n' > "$scratch/ca.ext"
+openssl x509 -req -in "$scratch/intermediate.csr" -CA "$scratch/root.pem" -CAkey "$scratch/test.key" \
+    -CAcreateserial -extfile "$scratch/ca.ext" -out "$scratch/intermediate.pem" 2>/dev/null
+openssl crl2pkcs7 -nocrl -certfile "$scratch/root.pem" -certfile "$scratch/intermediate.pem" \
+    -outform DER -out "$scratch/$bundle_member"
+(cd "$scratch" && zip -q bundle.zip "$bundle_member")
+openssl x509 -in "$scratch/root.pem" -outform DER -out "$scratch/root.der"
+fingerprint="$(openssl x509 -in "$scratch/root.pem" -noout -sha256 -fingerprint)"
+fingerprint="${fingerprint#*=}"
+fingerprint="${fingerprint//:/}"
+root_nickname="Linux-CAC-test (${fingerprint:0:16})"
 root="$test_home/.config/mozilla/firefox"
 modern="$test_home/.local/share/pki/nssdb"
 custom="$test_home/External Profile"
@@ -41,6 +56,8 @@ do
     printf '#!/bin/sh\nexit 1\n' > "$scratch/bin/$binary"
     chmod +x "$scratch/bin/$binary"
 done
+printf '#!/bin/sh\nexit 1\n' > "$scratch/bin/opensc-tool"
+chmod +x "$scratch/bin/opensc-tool"
 BROWSERS=('Firefox ESR:firefox-esr:firefox' 'Chromium:chromium:chromium' 'Chrome:google-chrome:chromium')
 
 # An earlier installer may have used a different display name for OpenSC.
@@ -51,17 +68,37 @@ for pass in first second
 do
     (main) > "$scratch/$pass.log"
     grep -q 'Certificate databases updated: 3' "$scratch/$pass.log"
-    grep -q 'Total certificates imported: 3' "$scratch/$pass.log"
+    grep -q 'Total certificates imported: 6' "$scratch/$pass.log"
     [[ ! -e "$(cat "$scratch/download-dir")" ]]
     for db in "$root/relative.default" "$custom" "$modern"
     do
-        certutil -L -d "sql:$db" -n 'Test CA.cer' >/dev/null
+        certutil -L -d "sql:$db" -n "$root_nickname" >/dev/null
+        certutil -L -d "sql:$db" | awk '
+            /^Linux-CAC-test / && $NF == "CT,," { root = 1 }
+            /^Linux-CAC-intermediate / && $NF !~ /[CT]/ { intermediate = 1 }
+            END { exit !(root && intermediate) }
+        '
         listing="$(modutil -dbdir "sql:$db" -list)"
         [[ "$(grep -c 'library name: .*opensc-pkcs11.so' <<< "$listing")" == 1 ]]
     done
 done
 [[ ! -e "$test_home/.pki" && ! -e "$root/unrelated.dir/cert9.db" ]]
 grep -q 'Module already present' "$scratch/second.log"
+grep -Fq 'OpenSC could not read a smart card' "$scratch/second.log"
+
+# Current Chrome uses a custom XDG data directory when there is no legacy DB.
+(
+    test_home="$scratch/chrome-home"
+    export XDG_DATA_HOME="$test_home/Custom Data"
+    db="$XDG_DATA_HOME/pki/nssdb"
+    mkdir -p "$db"
+    BROWSERS=('Google Chrome:google-chrome:chromium')
+    (main) > "$scratch/chrome.log"
+    grep -Fq 'Certificate databases updated: 1' "$scratch/chrome.log"
+    certutil -L -d "sql:$db" -n "$root_nickname" -r | cmp - "$scratch/root.der"
+    modutil -dbdir "sql:$db" -list | grep -Fq "library name: $module"
+    [[ ! -e "$test_home/.pki" && ! -e "$test_home/.local/share/pki" ]]
+)
 
 # Fresh Chromium, both DB locations, and a newly created Firefox default.
 ORIG_HOME="$scratch/fresh"
@@ -167,7 +204,7 @@ SNAP
             grep -q 'Certificate databases updated: 2' "$scratch/snap-$pass.log"
             for db in "$snap_fixture/First profile" "$snap_fixture/second"
             do
-                certutil -L -d "sql:$db" -n 'Test CA.cer' -r | cmp - "$scratch/Test CA.cer"
+                certutil -L -d "sql:$db" -n "$root_nickname" -r | cmp - "$scratch/root.der"
                 listing="$(modutil -dbdir "sql:$db" -list)"
                 [[ "$(grep -Fc "library name: $snap_module" <<< "$listing")" == 1 ]]
             done
@@ -187,7 +224,7 @@ SNAP
         (main) </dev/null > "$scratch/coexist.log"
         grep -Fq 'Configured browser(s): Firefox Firefox (Snap)' "$scratch/coexist.log"
         grep -q 'Certificate databases updated: 3' "$scratch/coexist.log"
-        certutil -L -d "sql:$test_home/.mozilla/firefox/native" -n 'Test CA.cer' >/dev/null
+        certutil -L -d "sql:$test_home/.mozilla/firefox/native" -n "$root_nickname" >/dev/null
 
         # A host-only library alias may load in modutil outside confinement.
         # A successful result must always leave the snap-visible path registered.
@@ -206,10 +243,10 @@ SNAP
     )
 fi
 
-printf 'invalid certificate\n' > "$scratch/broken.cer"
-zip -qj "$scratch/bundle.zip" "$scratch/broken.cer"
+printf 'invalid PKCS#7 bundle\n' > "$scratch/$bundle_member"
+(cd "$scratch" && zip -q bundle.zip "$bundle_member")
 expect_status "$E_DATABASE" main
-grep -q 'Could not import broken.cer' "$scratch/failure.log"
+grep -Fq 'Could not read the DoD PKCS#7 certificate bundle' "$scratch/failure.log"
 [[ ! -e "$(cat "$scratch/download-dir")" ]]
 
 # Keep the snap installed until a single source profile, including dotfiles,

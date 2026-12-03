@@ -69,14 +69,12 @@ Run the installer with `sudo` from your regular desktop account. It installs
 OpenSC and starts the smart-card service with root privileges. It imports
 certificates and registers OpenSC in browser databases as your desktop user.
 You can review the [installer in this fork](./cac_setup.sh) and the
-[certificate bundle from MilitaryCAC](https://militarycac.com/maccerts/AllCerts.zip).
+[DoD certificate bundle from DISA](https://www.cyber.mil/pki-pke/announcements).
 
 > [!note]
-> - The automated installation requires `wget` and `unzip` to run and will
->  install both during the setup if they are not already installed. If you don't
->  want either tool, remove it after the setup is complete using your package
->  manager (e.g., `sudo apt remove <command>`, `sudo dnf remove <command>`, or
->  `sudo pacman -R <command>`).
+> - Setup uses `wget`, `unzip`, and `openssl` to download and read the DoD
+>  certificate bundle. It installs missing tools through your package
+>  manager.
 > - The scripted installation has only been tested on the configurations listed in the
 >  [Supported Configurations](#supported-configurations)
 
@@ -93,6 +91,10 @@ wget -O cac_setup.sh https://raw.githubusercontent.com/jcfurey/linux_cac/main/ca
 ```bash
 curl -fsSLo cac_setup.sh https://raw.githubusercontent.com/jcfurey/linux_cac/main/cac_setup.sh && sudo bash ./cac_setup.sh
 ```
+
+If your desktop uses a custom `XDG_DATA_HOME`, pass it through to the installer
+with `sudo --preserve-env=XDG_DATA_HOME bash ./cac_setup.sh` so it can find
+Chrome's existing NSS database.
 
 ## Known Issues
 - The CAC PKCS#11 module is loaded directly into each detected browser's NSS
